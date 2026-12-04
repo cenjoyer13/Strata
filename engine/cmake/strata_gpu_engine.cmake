@@ -1131,6 +1131,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME native_moe_gated_test COMMAND native_moe_gated_test)
   set_tests_properties(native_moe_gated_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+  # STRATA_GR_ONE: the hyper-connection read's down + up in one launch, bitwise the two kernels (run "two" then "one")
+  add_executable(gr_one_parity src/kernels/gr_one_parity.cpp)
+  target_include_directories(gr_one_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(gr_one_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+
   # STRATA_ROUTER_FUSED: the router's projection + top-k in one launch, against a double-precision host reference
   add_executable(router_fused_parity src/kernels/router_fused_parity.cpp)
   target_include_directories(router_fused_parity PRIVATE ${_strata_gpu_include_directories})

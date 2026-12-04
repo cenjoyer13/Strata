@@ -2400,13 +2400,13 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
 // PF (STRATA_GR_UP_PF=1): every row's weights and inputs (none of them written by the down kernel) are loaded before the
 // part / ssg reduction, so their memory latency overlaps it.  The same arithmetic: the outputs are bitwise the same.
 template <int T, int G = 1, bool PF = false>
-__global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part,
-                                                           const float* __restrict__ ssg) {
+__device__ __forceinline__ void gr_up_q8_q32_body(const GrMulti& m, const float* __restrict__ part, const float* __restrict__ ssg,
+                                                  const int bx, unsigned* sync, const unsigned n_down) {
     __shared__ __align__(16) float lo[T][LR];
     __shared__ float rsS[T][HC];
     __shared__ float g[T][HC][Q32_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int d0 = blockIdx.x * Q32_COLS;
+    const int d0 = bx * Q32_COLS;
     constexpr int RPW8 = HC * Q32_COLS / Q32_WARPS;     // 8 rows per warp
     constexpr int NG = RPW8 / G;
     constexpr int NB = PF ? NG : 1;
@@ -2448,6 +2448,16 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
 #pragma unroll
         for (int sg = 0; sg < NG; ++sg) load_grp(sg * G, sg);
     }
+    if (sync != nullptr) {   // STRATA_GR_ONE: the down blocks of this launch publish part / ssg, then count themselves in sync[0]
+        if (t == 0) {
+            while (__hip_atomic_load(sync, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < n_down) __builtin_amdgcn_s_sleep(1);
+            __threadfence();
+            // the last up block past the wait zeroes both counters for the next launch (every down block has arrived)
+            if (atomicAdd(sync + 1, 1u) == (unsigned) Q32_BLOCKS - 1) { sync[1] = 0u; atomicExch(sync, 0u); }
+        }
+        __syncthreads();
+        __threadfence();
+    }
     if (t < T * HC) {
         const int k = t / HC, c = t - k * HC;
         float ss = 0.0f;
@@ -2455,12 +2465,12 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
         for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
         const float r = rsqrtf(ss / (float) N + m.a[k].eps);
         rsS[k][c] = r;
-        if (blockIdx.x == 0) m.a[k].rs[c] = r;
+        if (bx == 0) m.a[k].rs[c] = r;
     }
     __syncthreads();
     for (int i = t; i < T * PR; i += Q32_THREADS) {
         const int k = i / PR, r = i - k * PR;
-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
+        if (r >= LR && (bx != 0 || m.a[k].w_inject == nullptr)) continue;
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
@@ -2548,14 +2558,41 @@ using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
 // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
+template <int T, int G = 1, bool PF = false>
+__global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part,
+                                                           const float* __restrict__ ssg) {
+    gr_up_q8_q32_body<T, G, PF>(m, part, ssg, (int) blockIdx.x, nullptr, 0u);
+}
+
+// STRATA_GR_ONE=1 (HIP): the hyper-connection read's down and up kernels in ONE launch.  Blocks 0 .. n_down - 1 are the down
+// kernel's (only their first THREADS threads work), the last Q32_BLOCKS are the up kernel's: they load their weights first,
+// then wait for every down block (blocks start in index order, so the down blocks never wait for an up block).  Each value is
+// computed by the same code as in the two kernels: the outputs are bitwise the same.
+__device__ unsigned g_gr_one_sync[2];
+template <int T, int G>
+__global__ void __launch_bounds__(Q32_THREADS) gr_one_q8_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+    constexpr int RG1 = LR / (WARPS * 4) + 1;
+    constexpr unsigned NDOWN = (unsigned) (RG1 * Q8_NKC);
+    unsigned* sync = g_gr_one_sync;
+    if (blockIdx.x < NDOWN) {
+        if (threadIdx.x >= THREADS) return;
+        gr_down_q8_fast_body<T, 4, true>(m, part, ssg, (int) (blockIdx.x % RG1), (int) (blockIdx.x / RG1));
+        __syncthreads();
+        if (threadIdx.x == 0) { __threadfence(); atomicAdd(sync, 1u); }
+        return;
+    }
+    gr_up_q8_q32_body<T, G, true>(m, part, ssg, (int) (blockIdx.x - NDOWN), sync, NDOWN);
+}
+
 template <int T, int RPW = Q8_RPW, bool PFS = false>
-__global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+__device__ __forceinline__ void gr_down_q8_fast_body(const GrMulti& m, float* __restrict__ part, float* __restrict__ ssg,
+                                                     const int bx, const int by) {
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
     __shared__ float red[WARPS][T];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+    const int rg = bx, kc = by, c = kc / Q8_CPS;
     const bool inj = rg == RG_;
     const bool inj_bf16 = inj && m.a[0].q8_inject == nullptr;
     const int nrows = inj ? (((m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr) && warp < HC) ? 1 : 0) : RPW;
@@ -2671,6 +2708,11 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         const float v = tsum<P>(acc, lane);
         if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
     }
+}
+
+template <int T, int RPW = Q8_RPW, bool PFS = false>
+__global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+    gr_down_q8_fast_body<T, RPW, PFS>(m, part, ssg, (int) blockIdx.x, (int) blockIdx.y);
 }
 
 template <int T, int RPW = Q8_RPW, bool STREAM_LOAD = true>
@@ -4015,7 +4057,16 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
-    if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+    // STRATA_GR_ONE=1: the down and the q32 up kernel in one launch (gr_one_q8_kernel, below)
+    static const bool one_env = [] { const char* v = std::getenv("STRATA_GR_ONE"); return v != nullptr && std::atoi(v) != 0; }();
+#if !STRATA_GR_FAST_BUILD
+    const bool one = one_env && ts && pfs && m.a[0].q8_mixed != nullptr && qfuse_hc_local();
+#else
+    const bool one = false;
+    (void) one_env;
+#endif
+    if (one) {}
+    else if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else if (ts) {
 #if !defined(__HIPCC__)
         if (down_mode == 2) gr_down_q8_sm70_v2_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -4031,6 +4082,12 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
         static const int upg = [] { const char* v = std::getenv("STRATA_GR_Q32_G"); const int g = v ? std::atoi(v) : 1; return g == 2 || g == 4 || g == 8 ? g : 1; }();
         static const bool uppf = [] { const char* v = std::getenv("STRATA_GR_UP_PF"); return v != nullptr && std::atoi(v) != 0; }();
+        if (one) {   // the down launch above was skipped
+            constexpr int NDOWN1 = (LR / (WARPS * 4) + 1) * Q8_NKC;
+            if (upg == 2) gr_one_q8_kernel<T, 2><<<NDOWN1 + Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+            else gr_one_q8_kernel<T, 1><<<NDOWN1 + Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
+            return;
+        }
         if (uppf) {
             if (upg == 2) gr_up_q8_q32_kernel<T, 2, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
             else gr_up_q8_q32_kernel<T, 1, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
