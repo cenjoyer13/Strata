@@ -4,6 +4,8 @@
 //   3. switched off: R unchanged without a pending write; with one, R is BITWISE the write the fused read folds
 //      (fused_gr_read with apply), which is what keeps a loaded-but-off vector identical to the stock engine.
 //   4. a layer without a direction is untouched.
+//   5. two directions (project): h - s (h.v) v - s2 (h.v2) v2 against double precision, both dots from the same h;
+//      a layer whose second strength is 0 gives bitwise the one-direction result.
 
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -216,6 +218,67 @@ int main() {
                     same = same && got[i] == R[i] + dir[(size_t) (kLayer * N + j)];
                 }
         check(same, "add is h + d in every stream (bitwise)");
+    }
+
+    // ---- 5. two directions
+    std::printf("two directions\n");
+    {
+        // v1, v2: unit and orthogonal (Gram-Schmidt in double), at kLayer; the second one's strength is 0.5, the first's 1
+        std::vector<double> a((size_t) N), b((size_t) N);
+        double na = 0.0;
+        for (auto& x : a) { x = nd(rng); na += x * x; }
+        for (auto& x : a) x /= std::sqrt(na);
+        double dab = 0.0;
+        for (auto& x : b) x = nd(rng);
+        for (int64_t j = 0; j < N; ++j) dab += b[(size_t) j] * a[(size_t) j];
+        double nb = 0.0;
+        for (int64_t j = 0; j < N; ++j) { b[(size_t) j] -= dab * a[(size_t) j]; nb += b[(size_t) j] * b[(size_t) j]; }
+        for (auto& x : b) x /= std::sqrt(nb);
+        std::vector<float> d1((size_t) (L * N), 0.0f), d2((size_t) (L * N), 0.0f), s1v((size_t) L, 0.0f), s2v((size_t) L, 0.0f);
+        for (int64_t j = 0; j < N; ++j) {
+            d1[(size_t) (kLayer * N + j)] = (float) a[(size_t) j];
+            d2[(size_t) (kLayer * N + j)] = (float) b[(size_t) j];
+        }
+        s1v[(size_t) kLayer] = 1.0f;
+        s2v[(size_t) kLayer] = 0.5f;
+        if (!k::cvec_upload(d1, s1v, 0, 4, 44, N, HC, err, &d2, &s2v)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+        check(k::cvec().second() && k::cvec().covers(kLayer) && !k::cvec().covers(kOff), "two directions: second() and covers()");
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "two directions");
+        const auto got = down(dR, R.size());
+        double worst = 0.0, worst1 = 0.0;
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t c = 0; c < HC; ++c) {
+                const float* h = R.data() + t * D + c * N;
+                double dot1 = 0.0, dot2 = 0.0;
+                for (int64_t j = 0; j < N; ++j) { dot1 += (double) h[j] * a[(size_t) j]; dot2 += (double) h[j] * b[(size_t) j]; }
+                double after1 = 0.0;
+                for (int64_t j = 0; j < N; ++j) {
+                    const double want = h[j] - 1.0 * dot1 * a[(size_t) j] - 0.5 * dot2 * b[(size_t) j];
+                    const double g = got[(size_t) (t * D + c * N + j)];
+                    worst = std::fmax(worst, std::fabs(g - want));
+                    after1 += g * a[(size_t) j];
+                }
+                worst1 = std::fmax(worst1, std::fabs(after1));
+            }
+        std::printf("    max |err| %.3g, max |h'.v1| %.3g\n", worst, worst1);
+        check(worst < 1e-4, "h - s (h.v1) v1 - s2 (h.v2) v2 matches the double-precision reference");
+        check(worst1 < 1e-3, "s = 1: the first direction is projected out, the second one does not disturb it");
+        // second strength 0 at this layer: bitwise the one-direction kernel
+        s2v[(size_t) kLayer] = 0.0f;
+        if (!k::cvec_upload(d1, s1v, 0, 4, 44, N, HC, err, &d2, &s2v)) return 2;
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "second off");
+        const auto with0 = down(dR, R.size());
+        if (!k::cvec_upload(d1, s1v, 0, 4, 44, N, HC, err)) return 2;
+        up(dR, R);
+        k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "one direction");
+        check(std::memcmp(with0.data(), down(dR, R.size()).data(), R.size() * 4) == 0,
+              "second strength 0: bitwise the one-direction result");
+        check(!k::cvec().second(), "a new upload without a second direction clears it");
     }
 
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
