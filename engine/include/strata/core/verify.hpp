@@ -359,7 +359,7 @@ public:
     /// (its graphs are captured there).
     void set_always_publish(bool on) {
         always_publish_ = on;
-        if (on) { device_plan_ = false; device_hits_ = false; }
+        if (on) { device_plan_ = false; device_hits_ = false; early_hits_ = false; }
     }
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
@@ -617,6 +617,11 @@ private:
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
+    bool early_hits_ = false;             ///< STRATA_EARLY_HITS: the VRAM hits start on a device plan, the host's plan follows
+    int32_t* ehchk_ = nullptr;            ///< STRATA_EARLY_HITS_CHECK: the device's plan kept for the compare
+    uint32_t* h_ehbad_ = nullptr; uint32_t* m_ehbad_ = nullptr;   ///< the compare's count of differing plans (mapped)
+    int64_t eh_windows_ = 0;              ///< windows checked so far
+    uint32_t eh_bad_seen_ = 0;
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
     bool head_bitplane_used_ = false;     ///< captured graph ran vhead_bitplane_argmax directly into m_out_ (head_logits_ lazy)
     void ensure_head_logits(int T);       ///< materialize full head_logits_ from head_mixed_ on demand when head_bitplane_used_

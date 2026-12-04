@@ -1449,6 +1449,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                        device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));
 #endif
         if (device_hits_) device_plan_ = false;
+        // STRATA_EARLY_HITS=1 (opt-in): the doorbell graph with the host's plan as before, but the VRAM hit groups start
+        // on a plan the device makes from its residency table (resident_hits_plan), without waiting for the host's.
+        // The host's plan (same VRAM groups first, then its PCIe share) is copied in after them, so the PCIe share, the
+        // CPU rows, STRATA_ADAPT_FETCH's admissions and the combine all read it as before.
+        early_hits_ = !all_resident_ && !always_publish_ && !device_plan_ && !device_hits_ && hits.d_res != nullptr &&
+                      hits.cache_base != nullptr && [] { const char* e = std::getenv("STRATA_EARLY_HITS"); return e != nullptr && std::atoi(e) != 0; }();
     }
     // (halo's STRATA_VERIFY_RESIDENT=1 is this window's all_resident_ graph above, which 0.1.39 has on by default)
     if (g_qfuse() || g_qfuse_hc()) {   // S26: the HC read's q8_1 group counters, zeroed once (each launch leaves them zero)
@@ -1459,7 +1465,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qcnt_ = nullptr;
         }
     }
-    if (all_resident_ || device_plan_ || device_hits_) {
+    if (all_resident_ || device_plan_ || device_hits_ || early_hits_) {
         bool ok2 = true;
         if (device_plan_)
             ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
@@ -1468,7 +1474,23 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                   cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                              cudaMemcpyHostToDevice) == cudaSuccess;
         }
-        if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
+        if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; early_hits_ = false; }
+    }
+    if (early_hits_) {
+        const char* c = std::getenv("STRATA_EARLY_HITS_CHECK");
+        if (c != nullptr && std::atoi(c) != 0 && ehchk_ == nullptr) {
+            const size_t bytes = (size_t) 2 * (size_t) (plan_i32_ + 16) * sizeof(int32_t);
+            if (cudaMalloc((void**) &ehchk_, bytes) != cudaSuccess ||
+                cudaHostAlloc((void**) &h_ehbad_, 64, cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &m_ehbad_, h_ehbad_, 0) != cudaSuccess) {
+                cudaGetLastError();
+                ehchk_ = nullptr; h_ehbad_ = nullptr; m_ehbad_ = nullptr;
+            } else {
+                *(volatile uint32_t*) h_ehbad_ = 0;
+            }
+        }
+        std::fprintf(stderr, "strata verify: STRATA_EARLY_HITS=1: the VRAM hit groups start on the device's plan; the host's plan "
+                             "is copied in after them%s\n", ehchk_ != nullptr ? " (STRATA_EARLY_HITS_CHECK=1: every layer's two plans compared)" : "");
     }
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
@@ -1553,6 +1575,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
     // the same as without them.
     const bool dev_hits = !batch_rec_ && device_hits_active();
+    // STRATA_EARLY_HITS: one token group, the host's plan otherwise as in the doorbell graph (no peer / helper / balance /
+    // adaptive gate: each of those can let the host's table differ from the device's within a window)
+    const bool early_hits = early_hits_ && !batch_rec_ && !dev_hits && !ar_on() && !device_plan_ && !always_publish_ && G == 1 &&
+                            dec_batch && remote_opt_ == nullptr && m_bal_ == nullptr && adapt_gate_ == nullptr && !peer_autonomous_ &&
+                            hits_.d_res != nullptr && hits_.cache_base != nullptr;
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
@@ -2746,6 +2773,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
+            if (early_hits)   // STRATA_EARLY_HITS: the VRAM groups from the device's table, after the doorbell has rung
+                resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+            if (early_hits && ehchk_ != nullptr)
+                cudaMemcpyAsync(ehchk_ + (size_t) grp * (size_t) (plan_i32_ + 16), plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                (size_t) (plan_i32_ + 16) * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs);
             if (sh_fork_late) {
                 note_prio_fork(cs);
                 cudaEventRecord(ev_fork_, cs);
@@ -2897,6 +2931,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
+            } else if (early_hits) {
+                // STRATA_EARLY_HITS: pre() wrote the VRAM groups into pl; the host's plan is waited for after them
             } else {
                 if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
@@ -2911,9 +2947,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
+            if (early_hits) {
+                // the host's plan now: its VRAM groups are the ones just computed (the same table, the same order), and the
+                // PCIe share, the CPU rows and the combine read the rest of it.  The VRAM launch has read pl (same stream).
+                if (fuse_wait_on() && !prof_on_) {
+                    wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+                } else {
+                    wait_flag_ge(m_flagA_, ring, cs);
+                    copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+                }
+                if (ehchk_ != nullptr) plan_vram_compare(ehchk_ + (size_t) grp * (size_t) (plan_i32_ + 16), pl, capx, m_ehbad_, cs);
+            }   // (under the stage profile this wait counts in waitB)
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+            else if (early_hits && sink_.pcie_mode == 2) {}        // flag B guards DMA staging; mode 2 copies in the graph (below)
             else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
             if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
@@ -4228,6 +4276,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         *(volatile uint32_t*) h_plan_err_ = 0;
         err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
         return false;
+    }
+    if (h_ehbad_ != nullptr) {   // STRATA_EARLY_HITS_CHECK
+        ++eh_windows_;
+        const uint32_t bad = *(volatile uint32_t*) h_ehbad_;
+        if (bad != eh_bad_seen_ || eh_windows_ % 500 == 1) {
+            std::fprintf(stderr, "strata verify: STRATA_EARLY_HITS_CHECK: %lld windows, %u layer plans differed from the host's\n",
+                         (long long) eh_windows_, bad);
+            eh_bad_seen_ = bad;
+        }
     }
     commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);

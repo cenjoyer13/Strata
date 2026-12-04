@@ -1867,6 +1867,37 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     }
     check("resident_plan");
 }
+// STRATA_EARLY_HITS_CHECK: the VRAM part of the device's plan against the host's (layout as in resident_hits_plan_kernel)
+__global__ void plan_vram_compare_kernel(const int32_t* __restrict__ dev, const int32_t* __restrict__ host, long long capx,
+                                         uint32_t* bad) {
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    const int groups = dev[0];
+    __shared__ int diff;
+    if (threadIdx.x == 0) diff = groups != host[0] || dev[4 + groups] != host[4 + groups];
+    __syncthreads();
+    if (!diff) {
+        const int entries = dev[4 + groups];
+        const int32_t *ds = dev + 4, *hs = host + 4;
+        const int32_t *dd = ds + capx + 1, *hd = hs + capx + 1;
+        const int32_t *dt = dd + capx, *ht = hd + capx;
+        const unsigned long long* dp = (const unsigned long long*) (dev + ptr_off);
+        const unsigned long long* hp = (const unsigned long long*) (host + ptr_off);
+        int d = 0;
+        for (int i = threadIdx.x; i < groups; i += blockDim.x) d |= ds[i] != hs[i] || dp[i] != hp[i];
+        for (int i = threadIdx.x; i < entries; i += blockDim.x) d |= dd[i] != hd[i] || dt[i] != ht[i];
+        if (d) atomicOr(&diff, 1);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && diff) {
+        atomicAdd(bad, 1u);
+        __threadfence_system();
+    }
+}
+
+void plan_vram_compare(const int32_t* dev, const int32_t* host, long long capx, uint32_t* bad, void* stream) {
+    plan_vram_compare_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(dev, host, capx, bad);
+    check("plan_vram_compare");
+}
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream) {
