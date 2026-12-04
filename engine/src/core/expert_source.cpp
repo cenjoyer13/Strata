@@ -5669,7 +5669,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
-                            kd = 1;
+                            kd = P.admit_only ? -1 : 1;   // STRATA_EARLY_HITS=2: the CPU computes it; the fetch only admits
                             dma_src[fetches] = src;
                             pcie_i0[fetches] = i0;
                             ++fetches;

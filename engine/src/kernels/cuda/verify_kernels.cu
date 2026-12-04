@@ -1867,6 +1867,77 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     }
     check("resident_plan");
 }
+// STRATA_EARLY_HITS=2: the CPU rows of a window, as copy_rows_from_mapped_kernel with its folded wait (block = row; the
+// rows the device's plan computed, dst[0, *count), are written +0.0), and block 0 also keeps the host's admission list
+// (the PCIe picks given a VRAM slot: plan counts[2], ptr2[q] -> dst2[q] where dst2[q] != 0) in `adm` (device memory:
+// adm[0] = n, then n pairs src, dst) before the host may write the next layer's plan.
+__global__ void copy_rows_adm_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
+                                     const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count,
+                                     const volatile uint32_t* wait_flag, uint32_t wait_value,
+                                     const volatile int32_t* hplan, long long ptr2_i32, long long dst2_i32, int adm_cap,
+                                     unsigned long long* __restrict__ adm) {
+    const int row = blockIdx.x;
+    __shared__ int hit;
+    if (threadIdx.x == 0) {
+        while (*wait_flag < wait_value) strata_spin_pause();
+        __threadfence_system();
+        int h = 0;
+        const int c = *count;
+        for (int i = 0; i < c; ++i) h |= hit_rows[i] == row;
+        hit = h;
+        if (row == 0) {
+            int nf = hplan[2];
+            if (nf > adm_cap) nf = adm_cap;
+            const volatile unsigned long long* p2 = (const volatile unsigned long long*) (hplan + ptr2_i32);
+            const volatile unsigned long long* d2 = (const volatile unsigned long long*) (hplan + dst2_i32);
+            int m = 0;
+            for (int q = 0; q < nf; ++q) {
+                const unsigned long long d = d2[q];
+                if (d == 0) continue;
+                adm[1 + 2 * m] = p2[q];
+                adm[2 + 2 * m] = d;
+                ++m;
+            }
+            adm[0] = (unsigned long long) m;
+        }
+    }
+    __syncthreads();
+    float4* d = dst + (int64_t) row * row4;
+    if (hit) {
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        const volatile float4* sr = src + (int64_t) row * row4;
+        for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
+    }
+}
+
+// STRATA_EARLY_HITS=2: the admitted blobs (adm as above) copied from host memory into their VRAM slots, on a side stream
+__global__ void admit_blobs_kernel(const unsigned long long* __restrict__ adm, long long per) {
+    const long long total = (long long) adm[0] * per;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
+        const long long k = i / per, off = i - k * per;
+        ((uint4*) adm[2 + 2 * k])[off] = ((const uint4*) adm[1 + 2 * k])[off];
+    }
+}
+
+void copy_rows_adm(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows, const int32_t* count,
+                   const uint32_t* flag, uint32_t value, const int32_t* hplan, long long ptr2_i32, long long dst2_i32,
+                   int adm_cap, unsigned long long* adm, void* stream) {
+    if (width % 4 != 0 || ((uintptr_t) dst | (uintptr_t) src) % 16 != 0) {
+        std::fprintf(stderr, "copy_rows_adm: width must be a multiple of 4 and both pointers 16-byte aligned\n");
+        std::exit(1);
+    }
+    copy_rows_adm_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
+        width / 4, hit_rows, count, (const volatile uint32_t*) flag, value, (const volatile int32_t*) hplan, ptr2_i32, dst2_i32,
+        adm_cap, adm);
+    check("copy_rows_adm");
+}
+void admit_blobs(const unsigned long long* adm, int64_t blob_bytes, void* stream) {
+    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "admit_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
+    admit_blobs_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(adm, (long long) (blob_bytes / 16));
+    check("admit_blobs");
+}
+
 // STRATA_EARLY_HITS_CHECK: the VRAM part of the device's plan against the host's (layout as in resident_hits_plan_kernel)
 __global__ void plan_vram_compare_kernel(const int32_t* __restrict__ dev, const int32_t* __restrict__ host, long long capx,
                                          uint32_t* bad) {

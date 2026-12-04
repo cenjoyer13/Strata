@@ -1476,6 +1476,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; early_hits_ = false; }
     }
+    if (early_hits_ && [] { const char* e = std::getenv("STRATA_EARLY_HITS"); return e != nullptr && std::atoi(e) == 2; }() &&
+        adm_ == nullptr) {
+        if (cudaMalloc((void**) &adm_, (size_t) g.n_layers * (size_t) (1 + 2 * kStagingBlobs) * sizeof(unsigned long long)) != cudaSuccess ||
+            cudaMemset(adm_, 0, (size_t) g.n_layers * (size_t) (1 + 2 * kStagingBlobs) * sizeof(unsigned long long)) != cudaSuccess ||
+            make_stream(&adm_cs_) != cudaSuccess ||
+            cudaEventCreateWithFlags(&adm_fork_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&adm_join_, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            adm_ = nullptr;   // (the rest is left to the process's end; mode 1 runs)
+        } else {
+            early2_ = true;
+        }
+    }
     if (early_hits_) {
         const char* c = std::getenv("STRATA_EARLY_HITS_CHECK");
         if (c != nullptr && std::atoi(c) != 0 && ehchk_ == nullptr) {
@@ -1490,7 +1503,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             }
         }
         std::fprintf(stderr, "strata verify: STRATA_EARLY_HITS=1: the VRAM hit groups start on the device's plan; the host's plan "
-                             "is copied in after them%s\n", ehchk_ != nullptr ? " (STRATA_EARLY_HITS_CHECK=1: every layer's two plans compared)" : "");
+                             "is copied in after them%s%s\n", early2_ ? " (=2: the PCIe picks are CPU rows, admitted blobs copied beside the window)" : "", ehchk_ != nullptr ? " (STRATA_EARLY_HITS_CHECK=1: every layer's two plans compared)" : "");
     }
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
@@ -1580,6 +1593,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool early_hits = early_hits_ && !batch_rec_ && !dev_hits && !ar_on() && !device_plan_ && !always_publish_ && G == 1 &&
                             dec_batch && remote_opt_ == nullptr && m_bal_ == nullptr && adapt_gate_ == nullptr && !peer_autonomous_ &&
                             hits_.d_res != nullptr && hits_.cache_base != nullptr;
+    // STRATA_EARLY_HITS=2: no wait for the host's plan at all (the device's hit rows are the plan); the pool computes its
+    // PCIe picks on the CPU and the GPU only copies the admitted ones into their slots, beside the window (adm_cs_)
+    const bool early2 = early_hits && early2_ && sink_.pcie_mode == 2 && adm_ != nullptr;
+    if (!batch_rec_ && !ar_on()) early2_t_[T] = early2;
+    bool adm_forked = false;
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
@@ -2926,6 +2944,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+        } else if (early2) {
+            strata::dispatch::note("experts layer: STRATA_EARLY_HITS=2, the device's hit plan, CPU rows with the admission list, admitted blobs beside");
+            stamp(l, 19, grp);
+            grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+            stamp(l, 20, grp);
+            const long long ptr_off_i32 = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            unsigned long long* adm_l = adm_ + (size_t) (l - lb_) * (size_t) (1 + 2 * kStagingBlobs);
+            copy_rows_adm(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst, p_counts + 1, m_flag_, ring,
+                          m_plan_ + (size_t) grp * (size_t) plan_i32_, ptr_off_i32 + 2 * capx, (long long) dst2_off_,
+                          (int) kStagingBlobs, adm_l, cs);
+            stamp(l, 23, grp);
+            if (cudaEventRecord(adm_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(adm_cs_, adm_fork_, 0) != cudaSuccess) {
+                err = "verify: the admission branch could not fork";
+                return false;
+            }
+            admit_blobs(adm_l, (int64_t) lay.blob_bytes(l), adm_cs_);
+            adm_forked = true;
+            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+                              native_moe_combine_enabled() && n <= 8 &&
+                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         } else {
             strata::dispatch::notef("experts layer: partial residency, plan from %ld (1 = device plan, 0 = host pool), pcie_mode=%ld, remote_opt=%ld", (long) device_plan_, (long) sink_.pcie_mode, (long) (remote_opt_ != nullptr));
             if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
@@ -3047,6 +3086,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         stamp(l, 24, grp);
+        if (adm_forked && l + 1 == (le_ > 0 ? le_ : g.n_layers)) {   // STRATA_EARLY_HITS=2: the copies land inside the window
+            if (cudaEventRecord(adm_join_, adm_cs_) != cudaSuccess || cudaStreamWaitEvent(cs, adm_join_, 0) != cudaSuccess) {
+                err = "verify: the admission branch could not join";
+                return false;
+            }
+        }
         if (tap_on_ && !tap_block_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch
@@ -4469,6 +4514,7 @@ void Verifier::set_plan_slot(int grp) {
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.device_hits_only = !last_batch_ && device_hits_active();
+    sink_.admit_only = !last_batch_ && last_t_ >= 0 && last_t_ <= strata::kernels::kVerifyLongT && early2_t_[last_t_];
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
