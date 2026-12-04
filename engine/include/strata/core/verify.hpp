@@ -618,11 +618,9 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool early_hits_ = false;             ///< STRATA_EARLY_HITS: the VRAM hits start on a device plan, the host's plan follows
-    bool early2_ = false;                 ///< STRATA_EARLY_HITS=2: the PCIe picks are CPU rows, the admitted blobs copied on adm_cs_
+    bool early2_ = false;                 ///< STRATA_EARLY_HITS=2: the PCIe picks are CPU rows, the admitted blobs copied by DMA
     bool early2_t_[strata::kernels::kVerifyLongT + 1] = {};   ///< per window size: its doorbell graph was captured that way
-    unsigned long long* adm_ = nullptr;   ///< STRATA_EARLY_HITS=2: per layer [n, src, dst, ...] (1 + 2 kStagingBlobs)
-    cudaStream_t adm_cs_ = nullptr;
-    cudaEvent_t adm_fork_ = nullptr, adm_join_ = nullptr;
+    static void admit_dma(void* ctx, const uint8_t* const* src, const unsigned long long* dst, int n, size_t bytes);
     int32_t* ehchk_ = nullptr;            ///< STRATA_EARLY_HITS_CHECK: the device's plan kept for the compare
     uint32_t* h_ehbad_ = nullptr; uint32_t* m_ehbad_ = nullptr;   ///< the compare's count of differing plans (mapped)
     int64_t eh_windows_ = 0;              ///< windows checked so far

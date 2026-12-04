@@ -5749,6 +5749,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
+            if (P.admit_only && P.admit != nullptr) {   // STRATA_EARLY_HITS=2: only the admitted picks are copied
+                const uint8_t* asrc[64];
+                unsigned long long adst[64];
+                int na = 0;
+                for (int q = 0; q < fetches; ++q)
+                    if (P.dst2[q] != 0) { asrc[na] = dma_src[q]; adst[na] = P.dst2[q]; ++na; }
+                if (na > 0) P.admit(P.ctx, asrc, adst, na, (size_t) bb);
+            }
         }
         if (!P.device_hits_only) {
             P.start2[fetches] = entries;
@@ -5764,7 +5772,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             pt("publish", fetches);
             if (P.publish) P.publish(P.ctx);
             pt("fetch", fetches);
-            if (P.fetch) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // the copy engine, beside the CPU's work
+            if (P.fetch && !P.admit_only) P.fetch(P.ctx, dma_src, P.pcie_mode != 0 ? 0 : fetches, (size_t) bb);   // (=2: no flag B is waited for)   // the copy engine, beside the CPU's work
         }
     } else {
         for (int64_t i = 0; i < n; ++i) {

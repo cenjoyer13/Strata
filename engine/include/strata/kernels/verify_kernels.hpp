@@ -140,13 +140,6 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
                    bool allow_partial = false);
-/// STRATA_EARLY_HITS=2: copy_rows_from_mapped_after (wait for `flag` >= value, then the CPU rows; the rows `hit_rows[0,
-/// *count)` written +0.0) that also keeps the host plan's admitted PCIe picks (`hplan` mapped: counts[2], u64 ptr2 at int32
-/// index ptr2_i32, u64 dst2 at dst2_i32, at most adm_cap) in `adm` (device: [n, src0, dst0, ...]); admit_blobs copies them.
-void copy_rows_adm(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows, const int32_t* count,
-                   const uint32_t* flag, uint32_t value, const int32_t* hplan, long long ptr2_i32, long long dst2_i32,
-                   int adm_cap, unsigned long long* adm, void* stream);
-void admit_blobs(const unsigned long long* adm, int64_t blob_bytes, void* stream);
 /// STRATA_EARLY_HITS_CHECK: compares the VRAM part of two plans (the device's `dev`, the host's `host`, both laid out as
 /// resident_hits_plan writes them): the group count, the group starts and pointers, and the entries' rows and tokens up
 /// to the VRAM groups' end.  Adds 1 to `*bad` (mapped memory) when they differ.  One block.

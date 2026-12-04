@@ -417,6 +417,9 @@ struct GpuPlanSink {
     void (*publish)(void* ctx) = nullptr;
     /// Starts the DMA copies of `n` host blobs (pinned) into staging slots 0..n-1 and signals the GPU when they land.
     void (*fetch)(void* ctx, const uint8_t* const* src, int n, size_t bytes) = nullptr;
+    /// STRATA_EARLY_HITS=2 (admit_only): copies the `n` admitted host blobs (pinned) into their VRAM slots `dst` on the
+    /// copy engine; the verifier waits for them at the window's end.
+    void (*admit)(void* ctx, const uint8_t* const* src, const unsigned long long* dst, int n, size_t bytes) = nullptr;
     void* ctx = nullptr;
     /// Plan v0.3 P6: how a PCIe group reaches the GPU.  0 = the copy engine stages it (DMA, `fetch`); 1 = the grouped
     /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
