@@ -109,34 +109,7 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
     float acc[MAX_T];
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
-    if (fast != 0 && n == 2560) {
-        // BW-DENSE (STRATA_SMALL_UNR bit 1): the same ten passes (j = lane + 32 jj, all < n / 8 = 320) with a constant trip count, so the
-        // compiler can issue the weight and activation loads of several passes before the first FMA chain; the same FMAs in the same
-        // order (pass ascending, token inside): bitwise the loop below.
-#pragma unroll
-        for (int jj = 0; jj < 10; ++jj) {
-            const int j = lane + 32 * jj;
-            const uint4 wv = __ldg(w4 + j);
-            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-#pragma unroll
-            for (int t = 0; t < MAX_T; ++t) {
-                if (!EXACT_T && t >= T) break;
-                const float* xt = x + (size_t) t * n;
-                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
-                float a = acc[t];
-                a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
-                a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
-                a = fmaf(w4f, xb.x, a); a = fmaf(w5, xb.y, a);
-                a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
-                acc[t] = a;
-            }
-        }
-    } else
-    for (int j = lane; j < n / 8; j += 32) {
+    const auto accumulate = [&](int j) {
         const uint4 wv = __ldg(w4 + j);
         const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
         const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
@@ -155,6 +128,19 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
             a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
             acc[t] = a;
         }
+    };
+    // BW-DENSE (STRATA_SMALL_UNR bit 1): the same passes (j = lane + 32 jj, all < n / 8) with a constant trip count, so the compiler
+    // can issue the weight and activation loads of several passes before the first FMA chain; the same FMAs in the same order (pass
+    // ascending, token inside): bitwise the loop below.  n = 2048 (Qwen4-35B-A3B's q4_lite, upstream PR #7796) only with
+    // STRATA_SMALL_UNR_N=1 (fast == 2).
+    if (fast != 0 && n == 2560) {
+#pragma unroll
+        for (int jj = 0; jj < 10; ++jj) accumulate(lane + 32 * jj);
+    } else if (fast == 2 && n == 2048) {
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) accumulate(lane + 32 * jj);
+    } else {
+        for (int j = lane; j < n / 8; j += 32) accumulate(j);
     }
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) {
@@ -1255,6 +1241,9 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 // BW-DENSE STRATA_SMALL_UNR bit 1: see gdn_ab_body (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
 static int gdn_ab_fast() {
     static int per_dev[64];   // 0 unknown, else bit + 1
+    // STRATA_SMALL_UNR_N=1 (opt-in): also the n = 2048 constant-trip read (2: gdn_ab_body), bitwise the loop
+    static const bool any_n = [] { const char* v = std::getenv("STRATA_SMALL_UNR_N"); return v != nullptr && v[0] == '1'; }();
+    if (any_n) return 2;
     const char* e = std::getenv("STRATA_SMALL_UNR");
     if (e != nullptr) return (std::atoi(e) >> 1) & 1;
 #if defined(__HIPCC__)
