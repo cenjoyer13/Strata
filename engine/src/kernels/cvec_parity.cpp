@@ -7,6 +7,7 @@
 //   5. two directions (project): h - s (h.v) v - s2 (h.v2) v2 against double precision, both dots from the same h;
 //      a layer whose second strength is 0 gives bitwise the one-direction result.
 
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gr.hpp"
 
@@ -56,7 +57,9 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
-    constexpr int64_t L = 48, N = 2560, HC = 4, LR = 320, T = 5, D = HC * N;
+    // the sizes of the shape this build is compiled for (fused_gr_read has them as compile-time values)
+    constexpr int64_t L = strata::core::kCompiledGeometry.n_layers, N = strata::core::kCompiledGeometry.n_embd,
+                      HC = strata::core::kCompiledGeometry.hc, LR = strata::core::kCompiledGeometry.hc_lr, T = 5, D = HC * N;
     constexpr int64_t kLayer = 7, kOff = 3;   // steered / not steered
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.0f, 1.0f);
