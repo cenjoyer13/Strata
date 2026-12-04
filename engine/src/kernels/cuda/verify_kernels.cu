@@ -1609,11 +1609,11 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
 }
 
 template <int NT>
-__global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
-                                                                const int32_t* __restrict__ res, int n_expert,
-                                                                const uint8_t* cache_base,
-                                                                const unsigned long long* slot_off, long long blob,
-                                                                int32_t* __restrict__ pl, long long capx) {
+__device__ __forceinline__ void resident_hits_plan_body(const int32_t* __restrict__ ids, int n, int k,
+                                                        const int32_t* __restrict__ res, int n_expert,
+                                                        const uint8_t* cache_base,
+                                                        const unsigned long long* slot_off, long long blob,
+                                                        int32_t* __restrict__ pl, long long capx) {
     constexpr int NW = NT / 32;
     __shared__ int32_t s_ids[NT];
     __shared__ int32_t s_excl[NT];
@@ -1701,6 +1701,41 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
         counts[1] = entries;
         counts[2] = 0;
     }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* __restrict__ ids, int n, int k,
+                                                                const int32_t* __restrict__ res, int n_expert,
+                                                                const uint8_t* cache_base,
+                                                                const unsigned long long* slot_off, long long blob,
+                                                                int32_t* __restrict__ pl, long long capx) {
+    resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx);
+}
+
+// STRATA_BELL_PLAN: doorbell_publish_res (the rows to the host when a routed expert is not resident, the ids, the
+// ring) and resident_hits_plan in one launch.  The ring is stored (the step's own number, as STRATA_DOORBELL_STORE),
+// not read from host memory and incremented.  n = entries (tokens x k).
+template <int NT>
+__global__ void __launch_bounds__(NT) doorbell_hits_plan_kernel(const float* __restrict__ x, int64_t nx, const int32_t* __restrict__ ids,
+                                                                int n, int k, const int32_t* __restrict__ res, int n_expert,
+                                                                float* x_out, int32_t* ids_out, uint32_t* seq, uint32_t ring,
+                                                                const uint8_t* cache_base, const unsigned long long* slot_off,
+                                                                long long blob, int32_t* __restrict__ pl, long long capx) {
+    int any_miss = 0;
+    if ((int) threadIdx.x < n) {
+        const int32_t id = ids[threadIdx.x];
+        ids_out[threadIdx.x] = id;
+        if (id < 0 || id >= n_expert || res[id] < 0) any_miss = 1;
+    }
+    if (__syncthreads_or(any_miss))
+        for (int64_t i = threadIdx.x; i < nx; i += blockDim.x) x_out[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile uint32_t*) seq = ring;
+        __threadfence_system();
+    }
+    resident_hits_plan_body<NT>(ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx);
 }
 
 template <int NT>
@@ -1985,6 +2020,21 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
             ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
     }
     check("resident_hits_plan");
+}
+void doorbell_hits_plan(const float* x, int64_t nx, const int32_t* ids, int n_entries, int k, const int32_t* res_layer,
+                        int n_expert, float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t ring, const uint8_t* cache_base,
+                        const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, void* stream) {
+    if (n_entries > kResidentPlanMax) {
+        std::fprintf(stderr, "doorbell_hits_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
+        std::exit(1);
+    }
+    if (n_entries > kResidentPlanNarrow)
+        doorbell_hits_plan_kernel<kResidentPlanMax><<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(
+            x, nx, ids, n_entries, k, res_layer, n_expert, x_out, ids_out, d_seq, ring, cache_base, slot_off, blob, plan, capx);
+    else
+        doorbell_hits_plan_kernel<kResidentPlanNarrow><<<1, kResidentPlanNarrow, 0, (cudaStream_t) stream>>>(
+            x, nx, ids, n_entries, k, res_layer, n_expert, x_out, ids_out, d_seq, ring, cache_base, slot_off, blob, plan, capx);
+    check("doorbell_hits_plan");
 }
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream) {

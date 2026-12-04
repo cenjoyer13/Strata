@@ -342,6 +342,8 @@ bool env_on(const char* name) {
 #if defined(STRATA_USE_HIP)
 const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
+#else
+constexpr bool g_doorbell_store = false;   // (HIP only; read by STRATA_BELL_PLAN)
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
 // STRATA_LAUNCH_PROBE (STRIX-TDR): process start, and the first windows' launch timing
@@ -1598,6 +1600,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool early2 = early_hits && early2_ && sink_.pcie_mode == 2 && adm_ != nullptr;
     if (!batch_rec_ && !ar_on()) early2_t_[T] = early2;
     bool adm_forked = false;
+    // STRATA_BELL_PLAN=1 (with STRATA_EARLY_HITS): one launch fewer a layer, and the ring stored instead of read over PCIe
+    static const bool bell_plan = [] { const char* e = std::getenv("STRATA_BELL_PLAN"); return e != nullptr && std::atoi(e) != 0; }();
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
@@ -2786,12 +2790,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (remote_opt_ || always_publish_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+            else if (early_hits && bell_plan && !g_doorbell_store)   // STRATA_BELL_PLAN: the doorbell and the device's hit plan in one launch
+                doorbell_hits_plan(xm, (int64_t) n * N, ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert,
+                                   (int) g.n_expert, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1),
+                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
             else {
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
-            if (early_hits)   // STRATA_EARLY_HITS: the VRAM groups from the device's table, after the doorbell has rung
+            if (early_hits && !(bell_plan && !g_doorbell_store))   // STRATA_EARLY_HITS: the VRAM groups from the device's table, after the doorbell has rung
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);

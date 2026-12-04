@@ -157,6 +157,11 @@ void plan_vram_compare(const int32_t* dev, const int32_t* host, long long capx, 
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
+/// STRATA_BELL_PLAN: doorbell_publish_res (rows `x[0, nx)` to `x_out` when an entry's expert is not resident, the ids,
+/// the ring STORED as `ring`) and resident_hits_plan in one launch (one block; n_entries as resident_hits_plan).
+void doorbell_hits_plan(const float* x, int64_t nx, const int32_t* ids, int n_entries, int k, const int32_t* res_layer,
+                        int n_expert, float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t ring, const uint8_t* cache_base,
+                        const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx, void* stream);
 /// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
 /// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
 /// weights so their sum equals the row's original router weight sum.
