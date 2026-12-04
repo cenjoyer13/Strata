@@ -26,10 +26,13 @@ struct Cvec {
     const float* dir = nullptr;   ///< device, n_layers * n_embd: project = the unit v_l, add = d_l; zero rows elsewhere
     const float* s = nullptr;     ///< device, n_layers: project = s_l, add = 1; 0 = the layer is not steered
     const int* on = nullptr;      ///< device int: 0 = this request runs the stock model
+    const float* dir2 = nullptr;  ///< project mode only, optional: a second unit direction per layer, orthogonal to `dir`
+    const float* s2 = nullptr;    ///< its strength per layer (the kernel takes both dots from the same input)
     int mode = 0;                 ///< 0 = project, 1 = add
     int first = 0, last = -1;     ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
     bool loaded() const { return dir != nullptr; }
+    bool second() const { return dir2 != nullptr; }
     /// Layer l's FFN write is followed by the vector (with a real direction there).  Decided at load time, never
     /// per request: it changes where the residual write happens, so the graphs depend on it.
     bool covers(int64_t l) const { return loaded() && l >= first && l <= last && l < (int64_t) steered.size() && steered[(size_t) l]; }
@@ -41,7 +44,12 @@ const Cvec& cvec();
 
 /// Upload a vector built by the loader: `dir` is n_layers * n_embd, `s` n_layers (see `Cvec`).  Starts ON.
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err);
+                 int64_t n_embd, int64_t hc, std::string& err, const std::vector<float>* dir2 = nullptr,
+                 const std::vector<float>* s2 = nullptr);
+// dir2 / s2 (project mode): a second unit direction per layer, orthogonal to the first (the loader makes it so). The
+// kernel then removes both components, h - s (h.v) v - s2 (h.v2) v2, both dots from the same h. Without them (the
+// default) the kernel does exactly what it did before. The prompt path's fused write (STRATA_CVEC_FUSE) knows one
+// direction only, so it steps aside when `second()` is true.
 
 /// A layer split: put the loaded vector's tables on the CURRENT device too (cvec_apply uses the tables of the device
 /// it runs on).  No-op without a vector or when this device has them already.

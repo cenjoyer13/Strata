@@ -15,9 +15,9 @@ Cvec g_cvec;                 // the description; its device pointers are the upl
 bool g_on_host = false;
 // the tables on every device that holds them (a layer split applies the vector on several)
 constexpr int kDevices = 64;
-struct DevTables { float* dir = nullptr; float* s = nullptr; int* on = nullptr; };
+struct DevTables { float* dir = nullptr; float* s = nullptr; int* on = nullptr; float* dir2 = nullptr; float* s2 = nullptr; };
 DevTables g_dev[kDevices];
-std::vector<float> g_dir_host, g_s_host;
+std::vector<float> g_dir_host, g_s_host, g_dir2_host, g_s2_host;
 int cur_device() {
     int d = 0;
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kDevices) d = 0;
@@ -36,6 +36,16 @@ bool upload_here(std::string& err) {
         t = DevTables{};
         return false;
     }
+    if (!g_dir2_host.empty()) {
+        if (cudaMalloc(&t.dir2, g_dir2_host.size() * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&t.s2, g_s2_host.size() * sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(t.dir2, g_dir2_host.data(), g_dir2_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(t.s2, g_s2_host.data(), g_s2_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "control vector: device allocation failed (second direction)";
+            t = DevTables{};
+            return false;
+        }
+    }
     return true;
 }
 
@@ -46,18 +56,23 @@ __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __ex
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
-                            int64_t inj_ld, int write) {
+                            int64_t inj_ld, int write, const float* __restrict__ dir2,
+                            const float* __restrict__ s2_l) {
     const int c = blockIdx.x;
     const int64_t t = blockIdx.y;
     float* r = R + t * r_ld + (int64_t) c * n;
     const float s = s_l[layer];
     const bool steer = *on != 0 && s != 0.0f;   // uniform over the block
-    if (!steer && !write) return;
+    // the optional second direction (project mode, dir2 != nullptr only): the same projection along v2
+    const float s2 = dir2 != nullptr ? s2_l[layer] : 0.0f;
+    const bool steer2 = dir2 != nullptr && mode == 0 && *on != 0 && s2 != 0.0f;
+    if (!steer && !steer2 && !write) return;
     const float* v = dir + layer * n;
+    const float* v2 = dir2 != nullptr ? dir2 + layer * n : nullptr;
     const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
     const float* b = write ? bo + t * bo_ld : nullptr;
     float x[MAXK];
-    float dot = 0.0f;
+    float dot = 0.0f, dot2 = 0.0f;
 #pragma unroll
     for (int k = 0; k < MAXK; ++k) {
         const int d = threadIdx.x + k * THREADS;
@@ -66,6 +81,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
             if (write) xv = fmaf(b[d], w, xv);
             x[k] = xv;
             if (steer && mode == 0) dot = fmaf(xv, v[d], dot);
+            if (steer2) dot2 = fmaf(xv, v2[d], dot2);
         }
     }
     if (steer && mode == 0) {
@@ -83,12 +99,28 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
         __syncthreads();
         dot = part[0] * s;   // s (h . v)
     }
+    if (steer2) {
+        __shared__ float part2[THREADS / 32];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dot2 += __shfl_xor_sync(0xffffffffu, dot2, o);
+        if ((threadIdx.x & 31) == 0) part2[threadIdx.x >> 5] = dot2;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            float p = threadIdx.x < THREADS / 32 ? part2[threadIdx.x] : 0.0f;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+            if (threadIdx.x == 0) part2[0] = p;
+        }
+        __syncthreads();
+        dot2 = part2[0] * s2;   // s2 (h . v2)
+    }
 #pragma unroll
     for (int k = 0; k < MAXK; ++k) {
         const int d = threadIdx.x + k * THREADS;
         if (d < n) {
             float xv = x[k];
             if (steer) xv = mode == 0 ? fmaf(-dot, v[d], xv) : xv + v[d];
+            if (steer2) xv = fmaf(-dot2, v2[d], xv);
             r[d] = xv;
         }
     }
@@ -99,7 +131,8 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
 const Cvec& cvec() { return g_cvec; }
 
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err) {
+                 int64_t n_embd, int64_t hc, std::string& err, const std::vector<float>* dir2,
+                 const std::vector<float>* s2) {
     if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK) { err = "control vector: unsupported n_embd"; return false; }
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
     int prev = 0;   // a new vector replaces the old one on every device
@@ -111,24 +144,33 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
         cudaFree(g_dev[d].dir);
         cudaFree(g_dev[d].s);
         cudaFree(g_dev[d].on);
+        if (g_dev[d].dir2 != nullptr) { cudaFree(g_dev[d].dir2); cudaFree(g_dev[d].s2); }
         g_dev[d] = DevTables{};
     }
     cudaSetDevice(prev);
+    if (dir2 != nullptr && (mode != 0 || s2 == nullptr || dir2->size() != dir.size() || s2->size() != s.size())) {
+        err = "control vector: a second direction needs project mode and tables of the same size";
+        return false;
+    }
     g_dir_host = dir;
     g_s_host = s;
+    g_dir2_host = dir2 != nullptr ? *dir2 : std::vector<float>();
+    g_s2_host = dir2 != nullptr ? *s2 : std::vector<float>();
     g_on_host = true;
     if (!upload_here(err)) return false;
     const DevTables& t = g_dev[cur_device()];
     g_cvec.dir = t.dir;
     g_cvec.s = t.s;
     g_cvec.on = t.on;
+    g_cvec.dir2 = t.dir2;
+    g_cvec.s2 = t.s2;
     g_cvec.mode = mode;
     g_cvec.first = first;
     g_cvec.last = last;
     g_cvec.n_embd = n_embd;
     g_cvec.hc = hc;
     g_cvec.steered.assign(s.size(), false);
-    for (size_t l = 0; l < s.size(); ++l) g_cvec.steered[l] = s[l] != 0.0f;
+    for (size_t l = 0; l < s.size(); ++l) g_cvec.steered[l] = s[l] != 0.0f || (dir2 != nullptr && (*s2)[l] != 0.0f);
     return true;
 }
 
@@ -167,7 +209,7 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     const dim3 grid((unsigned) g_cvec.hc, (unsigned) T);
     cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
-                                                            inj, inj_ld, write ? 1 : 0);
+                                                            inj, inj_ld, write ? 1 : 0, t.dir2, t.s2);
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
 }
 
