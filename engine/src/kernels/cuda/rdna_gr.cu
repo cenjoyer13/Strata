@@ -5,6 +5,7 @@
 // split-K down + partial-folding up (opt-in via STRATA_GR_RDNA=1 or STRATA_HIP_FAST_DEC=1 on gfx11).
 // Ported from MIT Strata-rdna3 with CU-count-safe persistent fusion gating and WDDM-safe wall_clock64() spin guards
 // (rdna3_wddm_guard.hpp), operating directly on 0.2.18 FusedGrArgs (BF16 and s_down/s_up per-32 FP32-scale int8).
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -553,6 +554,9 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 }  // namespace
 
 bool rdna_gr_enabled() {
+    // The kernels above are written for N = 2560 and LR = 320 (Flash-Next): their tile sizes and loop counts are
+    // literals. On another shape (q4_lite: 2048 / 256) they read past the row and the draft layer gets NaN.
+    if (strata::core::kCompiledGeometry.n_embd != N || strata::core::kCompiledGeometry.hc_lr != LR) return false;
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_GR_RDNA")) return v[0] == '1' ? 1 : 0;
         if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
