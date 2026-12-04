@@ -57,6 +57,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/s2_gemv_quads.cu
                           src/kernels/cuda/s2_gemv_fast.cu
                           src/kernels/cuda/router_top10.cu
+                          src/kernels/cuda/router_fused.cu
                           src/kernels/cuda/quantize_act.cu
                           src/kernels/cuda/rope.cu
                           src/kernels/cuda/sampler.cu
@@ -1129,6 +1130,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(native_moe_gated_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_moe_gated_test COMMAND native_moe_gated_test)
   set_tests_properties(native_moe_gated_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+  # STRATA_ROUTER_FUSED: the router's projection + top-k in one launch, against a double-precision host reference
+  add_executable(router_fused_parity src/kernels/router_fused_parity.cpp)
+  target_include_directories(router_fused_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(router_fused_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME router_fused_parity COMMAND router_fused_parity)
 
   add_executable(router_top10_parity src/kernels/router_top10_parity.cpp)
   target_include_directories(router_top10_parity PRIVATE ${_strata_gpu_include_directories})
