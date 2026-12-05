@@ -1280,6 +1280,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(cvec_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME cvec_parity COMMAND cvec_parity)
+  add_executable(bell_plan_parity src/kernels/bell_plan_parity.cpp)
+  target_include_directories(bell_plan_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(bell_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME bell_plan_parity COMMAND bell_plan_parity)
 
   # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
   # `--bench` adds previous/new timings on engine-like shapes.
