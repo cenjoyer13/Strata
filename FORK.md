@@ -21,6 +21,7 @@ If you want Strata, use the upstream repository. If you have a bug that is not a
   - `STRATA_Q8_WAVE`, `STRATA_MMVF_WAVE`: the small Q8_0 and BF16 matrix-vector kernels as one wave32 per row (bitwise equal to the default; parity tests `q8_wave_parity`, `mmvf_wave_parity`).
   - A second control-vector direction per layer (`cvec`, project mode) and a `cvec_parity` test that takes its sizes from the compiled geometry.
 - Some commits in `qwen4-best` come from other people's pull requests to upstream. They keep their original author. They are not our work.
+- `STRATA_GU_NT512` in `qwen4-best` is upstream commit c0120dde4 (author Niko1221), picked as it is for the kernel file. Upstream turns it on by default only for CUDA 12.0 and 8.9; the author's profile turns it on for the RX 9070 XT.
 - `STRATA_SMALL_UNR_N` in `qwen4-best` is a port of upstream pull request #7796. Upstream has its own version now.
 - Nothing here changes the weights, the licenses of the models, or the files in `notices/`.
 
