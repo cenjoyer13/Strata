@@ -1,3 +1,8 @@
+> **This is an unofficial personal fork of [Niko1221/Strata](https://github.com/Niko1221/Strata).**
+> It is not affiliated with the Strata authors and it is not a release channel. It holds a few optimizations for one
+> setup: **Qwen4-35B-A3B on an AMD RX 9070 XT (gfx1201, 16 GB)**. All credit for Strata goes to its authors and contributors.
+> The license (MIT) and the copyright notice of upstream are unchanged. Details, branches and what is ours: [FORK.md](FORK.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
